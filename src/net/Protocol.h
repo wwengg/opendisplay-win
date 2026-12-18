@@ -12,11 +12,13 @@
 // so a tiny field-scanner is enough and keeps the dependency footprint at zero.
 namespace od {
 
-enum class ControlType { Hello, Touch, Scroll, Pencil, Proximity, Kf, CursorAck, Stats, Ping, Unknown };
+enum class ControlType { Hello, Touch, Scroll, Pencil, Proximity, Kf, CursorAck, Stats, Ping, Key, Mouse, Unknown };
 
 enum class TouchPhase { Began, Moved, Ended, Cancelled, Unknown };
 
 enum class PencilPhase { Hover, Down, Move, Up, Unknown };
+
+enum class MousePhase { Down, Move, Up, Unknown };
 
 // One hello.videoCaps envelope (PROTOCOL 6.5). 0 = limit absent. All limits
 // in one entry apply together; entries for the same codec are alternatives.
@@ -90,6 +92,26 @@ struct ProximityMsg {
     double y = 0.0;
 };
 
+// Fork-private additive messages (opendisplay-ohos fork, announced by
+// "fork":"ohos" + "keymap" in the sender's welcome). Upstream receivers
+// never send these; upstream senders can safely ignore them.
+struct KeyMsg {
+    // macOS kVK or Windows VK depending on the welcome's "keymap"
+    // ("win" = Windows VK, absent/"mac" = macOS kVK).
+    uint32_t code = 0;
+    bool down = false;
+    // CGEventFlags-style bitmask the two forks share: shift=1<<17,
+    // control=1<<18, alt=1<<19, command=1<<20.
+    int64_t flags = 0;
+};
+
+struct MouseMsg {
+    MousePhase phase = MousePhase::Unknown;
+    double x = 0.0; // normalized to the virtual display, MAY lie outside [0,1]
+    double y = 0.0; // (the macOS injector extrapolates onto adjacent displays)
+    uint32_t button = 0; // 0 = left, 1 = right
+};
+
 struct ControlMessage {
     ControlType type = ControlType::Unknown;
     HelloMsg hello;
@@ -98,6 +120,8 @@ struct ControlMessage {
     PencilMsg pencil;
     ProximityMsg proximity;
     PingMsg ping;
+    KeyMsg key;
+    MouseMsg mouse;
 };
 
 // Wire classification rule (spec §3 / PhoneReceiver.handleAnnexB):

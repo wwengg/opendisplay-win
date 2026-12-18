@@ -101,6 +101,14 @@ PencilPhase ParsePencilPhase(const std::string& phase)
     return PencilPhase::Unknown;
 }
 
+MousePhase ParseMousePhase(const std::string& phase)
+{
+    if (phase == "down") return MousePhase::Down;
+    if (phase == "move") return MousePhase::Move;
+    if (phase == "up") return MousePhase::Up;
+    return MousePhase::Unknown;
+}
+
 uint32_t PositiveU32(std::optional<double> v)
 {
     if (!v || !(*v > 0.0))
@@ -259,6 +267,20 @@ std::optional<ControlMessage> ParseControlMessage(const uint8_t* data, size_t si
     } else if (*type == "ping") {
         msg.type = ControlType::Ping;
         msg.ping.t = FindNumberField(json, "t").value_or(0.0);
+    } else if (*type == "key") {
+        // Fork-private (opendisplay-ohos): keyboard passthrough.
+        msg.type = ControlType::Key;
+        msg.key.code = static_cast<uint32_t>(FindNumberField(json, "code").value_or(0.0));
+        msg.key.down = FindBoolField(json, "down").value_or(false);
+        msg.key.flags = static_cast<int64_t>(FindNumberField(json, "flags").value_or(0.0));
+    } else if (*type == "mouse") {
+        // Fork-private (opendisplay-ohos): full mouse forwarding; coordinates
+        // are not clamped (see MouseMsg in Protocol.h).
+        msg.type = ControlType::Mouse;
+        msg.mouse.phase = ParseMousePhase(FindStringField(json, "phase").value_or(""));
+        msg.mouse.x = FindNumberField(json, "x").value_or(0.0);
+        msg.mouse.y = FindNumberField(json, "y").value_or(0.0);
+        msg.mouse.button = static_cast<uint32_t>(FindNumberField(json, "button").value_or(0.0));
     } else {
         msg.type = ControlType::Unknown; // e.g. sender ignores receiver "pong"
     }

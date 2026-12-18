@@ -889,7 +889,12 @@ while (!stopRequested_) {
         // and pressure never arrives. Sent once per connection and only from
         // this thread: the reader thread must never write to the socket, or
         // its frames would interleave with the video the capture loop sends.
-        static constexpr char kWelcome[] = "{\"type\":\"welcome\",\"pv\":3,\"min\":1}";
+        // "fork":"ohos" lets the opendisplay-ohos receiver enable its private
+        // key/mouse channel (unknown to upstream receivers, ignored as an
+        // unknown field elsewhere). "keymap":"win" tells it to send Windows VK
+        // codes instead of macOS kVK codes.
+        static constexpr char kWelcome[] =
+            "{\"type\":\"welcome\",\"pv\":3,\"min\":1,\"fork\":\"ohos\",\"keymap\":\"win\"}";
         bool welcomeSent = conn->SendFrame(reinterpret_cast<const uint8_t*>(kWelcome), sizeof(kWelcome) - 1);
         Logf(ip, "welcome sent: %s\n", welcomeSent ? "yes" : "FAILED");
 
@@ -1169,6 +1174,15 @@ std::thread reader([&] {
                     case ControlType::Proximity:
                         refreshInputRect();
                         input.HandleProximity(msg->proximity);
+                        break;
+                    case ControlType::Mouse:
+                        // Fork-private (opendisplay-ohos): real-mouse forwarding.
+                        refreshInputRect();
+                        input.HandleMouse(msg->mouse);
+                        break;
+                    case ControlType::Key:
+                        // Fork-private (opendisplay-ohos): keyboard passthrough.
+                        input.HandleKey(msg->key);
                         break;
                     case ControlType::CursorAck: {
                         std::lock_guard<std::mutex> clock(cursorNetMutex);

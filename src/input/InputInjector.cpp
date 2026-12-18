@@ -17,6 +17,53 @@ constexpr ULONG kMaxTouchContacts = 10;
 constexpr LONG kTouchContactHalfPx = 10; // default finger contact area (protocol has no size)
 constexpr UINT32 kMaxTouchPressure = 1024;
 
+// ---- fork-private keyboard channel (opendisplay-ohos) ----
+// The wire carries CGEventFlags-style bits so both forks share one format.
+constexpr int64_t kFlagShift = 1 << 17;   // NSEventModifierFlagShift
+constexpr int64_t kFlagControl = 1 << 18; // NSEventModifierFlagControl
+constexpr int64_t kFlagAlt = 1 << 19;     // NSEventModifierFlagOption
+constexpr int64_t kFlagCmd = 1 << 20;     // NSEventModifierFlagCommand
+constexpr unsigned kModShift = 1u << 0;
+constexpr unsigned kModCtrl = 1u << 1;
+constexpr unsigned kModAlt = 1u << 2;
+constexpr unsigned kModWin = 1u << 3;
+constexpr WORD kModVks[4] = { VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN };
+
+void InjectKey(WORD vk, bool down, bool extended)
+{
+    INPUT input{};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = vk;
+    input.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
+    SendInput(1, &input, sizeof(INPUT));
+}
+
+unsigned ModifierBitOf(WORD vk)
+{
+    switch (vk) {
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: return kModShift;
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL: return kModCtrl;
+        case VK_MENU: case VK_LMENU: case VK_RMENU: return kModAlt;
+        case VK_LWIN: case VK_RWIN: return kModWin;
+        default: return 0;
+    }
+}
+
+// Keys whose injected form needs the extended-key flag to reach the right
+// key (without it, arrows/home/ins read as their numpad counterparts).
+bool IsExtendedVk(WORD vk)
+{
+    switch (vk) {
+        case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
+        case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
+        case VK_INSERT: case VK_DELETE:
+        case VK_LWIN: case VK_RWIN: case VK_APPS:
+            return true;
+        default:
+            return vk >= VK_F13 && vk <= VK_F24;
+    }
+}
+
 // UIKit's spherical pen angles -> the tilt pair Windows wants (degrees,
 // -90..90), using the W3C Pointer Events conversion. The macOS injector's
 // formula is deliberately *not* reused: CGEvent tilt fields are normalized
@@ -192,6 +239,82 @@ void InputInjector::HandleScroll(const ScrollMsg& scroll)
     }
 }
 
+bool InputInjector::MouseAbsSpace(double nx, double ny, LONG& vx, LONG& vy) const
+{
+    // monitorRect_ is desktop-global (GetMonitorInfo rcMonitor), so a point may
+    // land past the monitor's edge (nx outside [0,1]) on an adjacent physical
+    // display — same roaming semantics as the macOS injector's screenPoint.
+    const double x = monitorRect_.left + nx * (monitorRect_.right - monitorRect_.left);
+    const double y = monitorRect_.top + ny * (monitorRect_.bottom - monitorRect_.top);
+    const LONG vsX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const LONG vsY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const LONG vsW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const LONG vsH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vsW <= 1 || vsH <= 1)
+        return false;
+    vx = static_cast<LONG>(std::lround((x - vsX) * 65535.0 / (vsW - 1)));
+    vy = static_cast<LONG>(std::lround((y - vsY) * 65535.0 / (vsH - 1)));
+    return true;
+}
+
+void InputInjector::HandleMouse(const MouseMsg& mouse)
+{
+    LONG vx = 0, vy = 0;
+    if (!MouseAbsSpace(mouse.x, mouse.y, vx, vy))
+        return;
+
+    const bool right = mouse.button == 1;
+    const DWORD move = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    switch (mouse.phase) {
+        case MousePhase::Down:
+            SendMouseInput(move | (right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN), vx, vy);
+            if (right) mouseRightDown_ = true; else mouseLeftDown_ = true;
+            break;
+        case MousePhase::Up:
+            SendMouseInput(move | (right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP), vx, vy);
+            if (right) mouseRightDown_ = false; else mouseLeftDown_ = false;
+            break;
+        case MousePhase::Move:
+            // Windows derives drag from the injected button state; no drag flag.
+            SendMouseInput(move, vx, vy);
+            break;
+        default:
+            break;
+    }
+}
+
+void InputInjector::HandleKey(const KeyMsg& key)
+{
+    // 1) Sync held modifiers to the flags bitmask. The receiver sends its own
+    //    modifier state with every event, so diffing keeps our injected state
+    //    matching what the remote keyboard reports (down arrives with its flag
+    //    set, up arrives with it cleared).
+    unsigned desired = 0;
+    if (key.flags & kFlagShift) desired |= kModShift;
+    if (key.flags & kFlagControl) desired |= kModCtrl;
+    if (key.flags & kFlagAlt) desired |= kModAlt;
+    if (key.flags & kFlagCmd) desired |= kModWin;
+    for (int i = 0; i < 4; ++i) {
+        const bool want = (desired >> i) & 1u;
+        const bool have = (injectedMods_ >> i) & 1u;
+        if (want != have) {
+            InjectKey(kModVks[i], want, IsExtendedVk(kModVks[i]));
+            if (want) {
+                injectedMods_ |= 1u << i;
+            } else {
+                injectedMods_ &= ~(1u << i);
+            }
+        }
+    }
+
+    // 2) Main key. A modifier key event is already covered by the sync above
+    //    — injecting it again would double-stroke it.
+    const WORD vk = static_cast<WORD>(key.code);
+    if (const unsigned bit = ModifierBitOf(vk); bit != 0 && (desired & bit) != 0)
+        return;
+    InjectKey(vk, key.down, IsExtendedVk(vk));
+}
+
 InputInjector::~InputInjector()
 {
     if (touchDevice_ != nullptr)
@@ -312,6 +435,23 @@ void InputInjector::HandlePencil(const PencilMsg& pencil)
 void InputInjector::EndSession()
 {
     ReleaseAllTouches();
+
+    // Fork-private channel cleanup: a link that dies mid-keystroke must not
+    // leave a forwarded button or modifier stuck on the PC.
+    if (mouseLeftDown_) {
+        SendMouseInput(MOUSEEVENTF_LEFTUP);
+        mouseLeftDown_ = false;
+    }
+    if (mouseRightDown_) {
+        SendMouseInput(MOUSEEVENTF_RIGHTUP);
+        mouseRightDown_ = false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if ((injectedMods_ >> i) & 1u) {
+            InjectKey(kModVks[i], false, IsExtendedVk(kModVks[i]));
+        }
+    }
+    injectedMods_ = 0;
 
     if (penDevice_ == nullptr)
         return;
